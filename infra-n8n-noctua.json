@@ -189,7 +189,7 @@
     {
       "parameters": {
         "operation": "upload",
-        "bucketName": "noctua-2026-bucket-bronze",
+        "bucketName": "noctua-bronze-259845991425-us-east-1",
         "fileName": "external/base_externa_bronze_pi.csv",
         "additionalFields": {}
       },
@@ -425,7 +425,7 @@
     {
       "parameters": {
         "operation": "upload",
-        "bucketName": "noctua-2026-bucket-bronze",
+        "bucketName": "noctua-bronze-259845991425-us-east-1",
         "fileName": "scripts/gold.py",
         "additionalFields": {}
       },
@@ -447,7 +447,7 @@
     {
       "parameters": {
         "operation": "upload",
-        "bucketName": "noctua-2026-bucket-bronze",
+        "bucketName": "noctua-bronze-259845991425-us-east-1",
         "fileName": "scripts/silver.py",
         "additionalFields": {}
       },
@@ -582,7 +582,7 @@
       "parameters": {
         "resource": "folder",
         "operation": "delete",
-        "bucketName": "noctua-2026-bucket-bronze",
+        "bucketName": "noctua-bronze-259845991425-us-east-1",
         "folderKey": "scripts/"
       },
       "type": "n8n-nodes-base.awsS3",
@@ -604,7 +604,7 @@
       "parameters": {
         "resource": "folder",
         "operation": "delete",
-        "bucketName": "noctua-2026-bucket-bronze",
+        "bucketName": "noctua-bronze-259845991425-us-east-1",
         "folderKey": "external/"
       },
       "type": "n8n-nodes-base.awsS3",
@@ -626,7 +626,7 @@
       "parameters": {
         "resource": "bucket",
         "operation": "delete",
-        "name": "noctua-2026-bucket-bronze"
+        "name": "noctua-bronze-259845991425-us-east-1"
       },
       "type": "n8n-nodes-base.awsS3",
       "typeVersion": 2,
@@ -647,7 +647,7 @@
       "parameters": {
         "resource": "bucket",
         "operation": "delete",
-        "name": "noctua-2026-bucket-silver"
+        "name": "noctua-silver-259845991425-us-east-1"
       },
       "type": "n8n-nodes-base.awsS3",
       "typeVersion": 2,
@@ -668,7 +668,7 @@
       "parameters": {
         "resource": "bucket",
         "operation": "delete",
-        "name": "noctua-2026-bucket-gold"
+        "name": "noctua-gold-259845991425-us-east-1"
       },
       "type": "n8n-nodes-base.awsS3",
       "typeVersion": 2,
@@ -703,7 +703,7 @@
       "parameters": {
         "resource": "folder",
         "operation": "delete",
-        "bucketName": "noctua-2026-bucket-silver",
+        "bucketName": "noctua-silver-259845991425-us-east-1",
         "folderKey": "df_final/"
       },
       "type": "n8n-nodes-base.awsS3",
@@ -725,7 +725,7 @@
       "parameters": {
         "resource": "folder",
         "operation": "delete",
-        "bucketName": "noctua-2026-bucket-silver",
+        "bucketName": "noctua-silver-259845991425-us-east-1",
         "folderKey": "silver/"
       },
       "type": "n8n-nodes-base.awsS3",
@@ -747,7 +747,7 @@
       "parameters": {
         "resource": "folder",
         "operation": "delete",
-        "bucketName": "noctua-2026-bucket-gold",
+        "bucketName": "noctua-gold-259845991425-us-east-1",
         "folderKey": "gold/"
       },
       "type": "n8n-nodes-base.awsS3",
@@ -769,7 +769,7 @@
       "parameters": {
         "resource": "folder",
         "operation": "delete",
-        "bucketName": "noctua-2026-bucket-gold",
+        "bucketName": "noctua-gold-259845991425-us-east-1",
         "folderKey": "df_gold/"
       },
       "type": "n8n-nodes-base.awsS3",

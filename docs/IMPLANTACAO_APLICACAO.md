@@ -56,7 +56,9 @@ Ubuntu no parâmetro público SSM.
 
 A role das EC2s precisa das permissões do SSM Agent e de `ssm:GetParameter` para os
 segredos usados, além de KMS quando aplicável. A EC2 banco precisa de `s3:PutObject`
-no bucket de backup. O backend precisa de acesso a Athena, Glue e aos dados/resultados
+no bucket de backup e, com propostas habilitadas, de `ssm:DescribeParameters` e
+`ssm:PutParameter` para criar a senha do escritor e publicar a CA MySQL.
+O backend precisa de acesso a Athena, Glue e aos dados/resultados
 S3. No Academy, confirme essas permissões com o laboratório; o nome da role sozinho
 não garante o acesso.
 
@@ -132,6 +134,127 @@ O script constrói ambas as imagens para `linux/amd64`, executa os testes do Doc
 do backend e o verificador de empacotamento, publica as imagens e imprime referências
 `docker.io/usuario/imagem@sha256:...`. Copie as referências para a configuração local.
 Não reutilize a tag de uma release; o deploy exige digest, não `latest`.
+
+### Envio de propostas na AWS
+
+Com `n8n_proposal` configurado, a implantação prepara automaticamente o MySQL e sua
+credencial antes de publicar o workflow. Para preparar somente o banco antes do acesso
+Bedrock, siga [Preparação da apresentação](PREPARACAO_APRESENTACAO.md).
+`Workflow - Textract.json` é o workflow usado pelo deploy:
+confirma o recebimento com 202 e, após OCR/matching, grava as 11 tabelas em uma
+transação antes de gerar o relatório. Configure também `n8n_proposal.mysql_credential_id`.
+O baseline novo inclui a chave única `Processamento.execution_id`; a preparação
+detalha a migração explícita para bancos criados com o baseline anterior.
+
+O `compute.yaml` já contém a EC2 dedicada `EC2N8N` (`ec2-n8n`) na subnet
+`PRIVATE-BACKEND`. A aplicação mantém o endereço do upload na mesma origem do dashboard:
+
+```text
+Navegador → ALB do dashboard → Nginx A/B
+  POST /webhook/noctua/proposta → EC2 privada n8n:5678
+  /api/dashboard/*             → EC2 privada do backend:8080
+```
+
+Somente o `POST` exato de propostas é encaminhado ao n8n. O editor, a API administrativa
+e o webhook de teste não são publicados pelo ALB. A porta `5678` do n8n recebe tráfego
+apenas do security group dos frontends. O upload herda o CIDR de acesso do dashboard.
+Mantenha-o restrito para a PoC, pois o dashboard não autentica o usuário que envia o PDF.
+
+1. Em uma stack `compute` existente, gere o change set e revise as alterações antes de aplicar.
+   A automação preserva a instância existente e os demais recursos da stack:
+
+   ```powershell
+   python scripts/application.py compute-n8n-plan
+   python scripts/application.py apply --change-set ARN_DO_CHANGE_SET
+   ```
+
+2. Na primeira configuração, acesse o n8n pelo Session Manager (requer o plugin local e a
+   instância `Online` no SSM). Substitua `ID_DA_EC2_N8N` pelo output `N8nInstanceId`:
+
+   ```powershell
+   aws ssm start-session --profile noctua-lab --region us-east-1 --target ID_DA_EC2_N8N --document-name AWS-StartPortForwardingSession --parameters portNumber=5678,localPortNumber=5679
+   ```
+
+   Abra `http://localhost:5679`. No n8n 2.x, configure o usuário, crie as credenciais de
+   AWS (S3/Lambda), AWS Bedrock e Pinecone no mesmo projeto do usuário de deploy, e gere
+    uma chave da API com acesso a listar, criar, atualizar e publicar workflows,
+    além de ler/criar/atualizar/testar credenciais. Salve a
+   chave como `SecureString` no SSM. A role da EC2 do n8n precisa ler esse parâmetro.
+   A stack `compute` provisiona `start-textract` e `get-text` (Node.js 22, `LabRole`),
+   inclusive pelo comando `compute-n8n-plan`. O bucket de propostas é o bronze da stack
+    de storage (`noctua-bronze-259845991425-us-east-1`), importado por `BronzeBucketName`.
+   Os outputs `ProposalsBucketName`, `StartTextractLambdaArn` e `GetTextLambdaArn`
+   identificam os recursos para o workflow. A `LabRole` precisa permitir
+   `textract:StartDocumentTextDetection`, `textract:GetDocumentTextDetection`, leitura
+   dos PDFs no bronze e logs; a credencial AWS do n8n precisa de upload no bronze e
+   `lambda:InvokeFunction` nas duas funções. Bucket, Lambdas e n8n devem usar a mesma região.
+
+   Cadastre a chave Pinecone no campo **API Key** de uma credencial **Pinecone API**
+   no n8n; `pinecone_credential_id` recebe o ID dessa credencial, não a chave.
+   Os índices `catalogo` e `rag-noctua-funcionarios` devem existir.
+   É possível provisionar a compute e testar o OCR antes de configurar Bedrock.
+   Para publicar e executar o fluxo completo, configure também `bedrock_credential_id`
+   com acesso aos modelos de chat e embeddings usados no workflow.
+
+3. Em `files/application.local.json`, preencha a opção abaixo. Use o ID das credenciais
+   da instância AWS do n8n, disponível no endereço ao abrir cada credencial no editor:
+
+   ```json
+   "n8n_proposal": {
+     "api_key_parameter": "/noctua/lab/n8n/proposal-api-key",
+     "aws_credential_id": "ID_DA_CREDENCIAL_S3_LAMBDA",
+     "bedrock_credential_id": "ID_DA_CREDENCIAL_BEDROCK",
+      "pinecone_credential_id": "ID_DA_CREDENCIAL_PINECONE",
+      "mysql_credential_id": "noctua-mysql",
+       "bucket": "noctua-bronze-259845991425-us-east-1",
+      "start_function": "start-textract",
+      "get_text_function": "get-text"
+   }
+   ```
+
+4. Publique uma nova release dos frontends A/B. `--update-config` grava os dois digests
+   no `application.local.json` somente depois de ambos os pushes concluírem. Para uma
+   única imagem, omita `--frontend-variants`. O build padrão usa a rota relativa, sem
+   IP ou host do n8n:
+
+   ```powershell
+   python scripts/publish_images.py --namespace SEU_USUARIO --release SUA_NOVA_RELEASE --frontend-only --frontend-variants --update-config files/application.local.json
+   ```
+
+5. Crie previamente a senha de leitura da API com `python scripts/application.py init-db-secret`
+   se o parâmetro configurado ainda não existir. Recrie os mounts locais com
+   `docker compose up -d --build`, importe a versão atual de
+   `application-n8n-noctua.json` e execute **Start application deploy**. A automação
+    atualiza a stack da aplicação e executa, aguardando sucesso a cada etapa:
+    `database` → `proposal-database` → `n8n-mysql` → `n8n-proposal` → `backend` →
+    assets de todos os frontends → frontends. A credencial é testada por conexão real
+    antes da publicação de `Noctua - Propostas (deploy SSM)`; qualquer falha interrompe
+    a sequência. Por CLI, use `plan`, `apply` e `deploy`, que seguem a mesma ordem.
+   Se outra cópia do workflow já estiver publicada na mesma instância, despublique-a
+    antes de rodar o deploy para liberar o caminho do webhook.
+
+A senha de escrita e a CA usam o mesmo prefixo de `db_password_parameter`:
+para `/noctua/lab/mysql/api-password`, os parâmetros são
+`/noctua/lab/mysql/n8n-password` (SecureString) e `/noctua/lab/mysql/n8n-ca` (String).
+A senha é gerada na EC2 banco somente se ausente e reutilizada em novas implantações.
+O ID MySQL padrão é `noctua-mysql`; `n8n_proposal.mysql_credential_id` permite
+configurar outro ID gerenciado pela automação. Os quatro caminhos SSM devem ser distintos.
+
+O teste automático usa um POST sem arquivo e espera a rejeição do workflow, sem acionar
+S3, Lambda, Bedrock ou Pinecone. Depois, em **Criar projeto**, envie um PDF de teste e
+confirme o processamento em **Executions** pelo ID exibido no dashboard. Use `null` em
+`n8n_proposal` para desabilitar a integração do dashboard em um ambiente.
+
+Validação local, com containers descartáveis e serviços AWS simulados:
+
+```powershell
+python -m unittest discover -s tests -p "test_*.py"
+python tests/check_application_workflow.py --http --proposal
+python tests/check_proposal_deploy.py --frontend-image elersonalves/noctua-frontend:SUA_RELEASE
+```
+
+O último teste usa a API real do n8n, instala e atualiza a mesma cópia do workflow,
+verifica o upload multipart e o proxy Nginx, com rede externa desabilitada.
 
 Para gerar dois frontends visualmente diferentes, acrescente `--frontend-variants`.
 O script produz A (azul) e B (laranja) a partir do mesmo build, testa ambos e imprime
@@ -246,7 +369,7 @@ o processamento/catalogação de dados ainda está pendente; não é falha de co
 com o MySQL. Execute o processamento e o crawler antes de repetir o deploy.
 
 Nesta configuração, os indicadores usam a camada Silver. `silver.py` grava o
-dataset principal em Parquet diretamente em `s3://noctua-2026-bucket-silver/silver/`, alvo
+dataset principal em Parquet diretamente em `s3://noctua-silver-259845991425-us-east-1/silver/`, alvo
 do crawler `noctua-silver-crawler`, para gerar `noctua_analytics.silver`. A saída
 auxiliar fica em `silver_gerais/`, fora do alvo, com `cargo_map` serializado como
 JSON em uma coluna de texto compatível com CSV. Não misture esquemas diferentes

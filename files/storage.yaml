@@ -5,7 +5,7 @@ Resources:
   BronzeBucket:
     Type: AWS::S3::Bucket
     Properties:
-      BucketName: noctua-2026-bucket-bronze
+      BucketName: noctua-bronze-259845991425-us-east-1
       PublicAccessBlockConfiguration:
         BlockPublicAcls: true
         IgnorePublicAcls: true
@@ -15,7 +15,7 @@ Resources:
   SilverBucket:
     Type: AWS::S3::Bucket
     Properties:
-      BucketName: noctua-2026-bucket-silver
+      BucketName: noctua-silver-259845991425-us-east-1
       PublicAccessBlockConfiguration:
         BlockPublicAcls: true
         IgnorePublicAcls: true
@@ -25,7 +25,7 @@ Resources:
   GoldBucket:
     Type: AWS::S3::Bucket
     Properties:
-      BucketName: noctua-2026-bucket-gold
+      BucketName: noctua-gold-259845991425-us-east-1
       PublicAccessBlockConfiguration:
         BlockPublicAcls: true
         IgnorePublicAcls: true

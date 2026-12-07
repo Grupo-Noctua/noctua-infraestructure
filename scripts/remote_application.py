@@ -13,20 +13,30 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
+import ssl
 import subprocess
 import tempfile
 import time
+from urllib.error import HTTPError
+from urllib.parse import quote, urlencode
+from urllib.request import ProxyHandler, Request, build_opener
 
 
 ROOT = Path('/opt/noctua')
 MYSQL_NETWORK_CONFIG = Path('/etc/mysql/mysql.conf.d/noctua.cnf')
 JDBC_ROUTES = ['projetos/total', 'projetos', 'ferramentas/mais-utilizada', 'projetos/tecnologia']
 ATHENA_ROUTES = ['funcionarios/total', 'funcionarios/tecnologia', 'funcionarios/senioridade', 'funcionarios/area']
+PROPOSAL_PATH = '/webhook/noctua/proposta'
+MYSQL_CREDENTIAL_ID = 'noctua-mysql'
+MYSQL_CREDENTIAL_NAME = 'Noctua MySQL (SSM)'
 
 
 def run(*args, input=None, timeout=600, check=True):
-    result = subprocess.run(args, input=input, text=True, capture_output=True, timeout=timeout)
+    # AWS_PAGER works with CLI v2 and is harmless for Ubuntu's packaged CLI v1.
+    env = {**os.environ, 'AWS_PAGER': ''} if Path(args[0]).name == 'aws' else None
+    result = subprocess.run(args, input=input, text=True, capture_output=True, timeout=timeout, env=env)
     if check and result.returncode:
         # Do not propagate SQL/passwords, env contents or authentication output into SSM logs.
         raise RuntimeError(f'{Path(args[0]).name} failed (exit {result.returncode}); inspect the service on the instance')
@@ -43,7 +53,7 @@ def write_private(path, text):
 
 
 def aws(config, *args):
-    output = run('aws', *args, '--region', config['region'], '--output', 'json', '--no-cli-pager').stdout
+    output = run('aws', *args, '--region', config['region'], '--output', 'json').stdout
     return json.loads(output) if output.strip() else {}
 
 
@@ -240,6 +250,136 @@ def backup(config):
     print('Consistent backup uploaded to S3')
 
 
+def ensure_writer_secret(config):
+    """Create once on the database instance; redeploys reuse the stored password."""
+    name = config['writer_password_parameter']
+    def metadata():
+        return aws(config, 'ssm', 'describe-parameters', '--parameter-filters',
+                   json.dumps([{'Key': 'Name', 'Option': 'Equals', 'Values': [name]}]))['Parameters']
+
+    parameters = metadata()
+    if not parameters:
+        try:
+            # AWS CLI v2 does not reliably read /dev/stdin for --cli-input-json.
+            # Keep the secret in a private, seekable file on the instance only.
+            with tempfile.TemporaryDirectory(prefix='noctua-ssm-secret-') as directory:
+                request = Path(directory) / 'parameter.json'
+                write_private(request, json.dumps({
+                    'Name': name, 'Type': 'SecureString',
+                    'Value': secrets.token_hex(32), 'Overwrite': False,
+                }))
+                run('aws', 'ssm', 'put-parameter', '--cli-input-json', 'file://' + str(request),
+                    '--region', config['region'], '--output', 'json')
+            return
+        except RuntimeError:
+            # Another deployment may have created it. Never overwrite/rotate it.
+            parameters = metadata()
+            if not parameters:
+                raise
+    if parameters[0]['Type'] != 'SecureString':
+        raise ValueError('Writer password must be a SecureString')
+
+
+def mysql_ca_certificate(value):
+    # Some MySQL-generated PEM files have a trailing C-string NUL terminator.
+    # Remove only trailing padding; interior NULs indicate a malformed certificate.
+    ca = value.rstrip('\x00 \t\r\n') + '\n'
+    if '\x00' in ca:
+        raise ValueError('MySQL CA contains an interior NUL byte')
+    ssl.create_default_context(cadata=ca)
+    return ca
+
+
+def prepare_proposal_database(config):
+    """Prepare only the n8n account, after the normal database bootstrap."""
+    n8n_ip = str(ipaddress.IPv4Address(config['n8n_private_ip']))
+    parameter_name = config['writer_password_parameter']
+    if not re.fullmatch(r'/[a-zA-Z0-9_./-]+', parameter_name):
+        raise ValueError('Invalid writer password parameter')
+    if parameter_name == config['db_password_parameter']:
+        raise ValueError('Use a separate password parameter for the n8n writer')
+    if mysql("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='NOCTUA';") != '11':
+        raise RuntimeError('Run the application database bootstrap before preparing the n8n writer')
+    if config.get('initialize_writer_secret'):
+        names = [config[key] for key in ('writer_password_parameter', 'db_password_parameter',
+                                        'mysql_ca_parameter', 'n8n_api_key_parameter')]
+        if len(set(names)) != 4 or any(not re.fullmatch(r'/[a-zA-Z0-9_./-]+', name) for name in names):
+            raise ValueError('Password, API key, CA and reader password require separate valid SSM parameters')
+        ensure_writer_secret(config)
+    password = db_password({**config, 'db_password_parameter': parameter_name})
+    mysql(f"CREATE USER IF NOT EXISTS 'noctua_n8n'@'{n8n_ip}' IDENTIFIED BY '{password}'; "
+          f"ALTER USER 'noctua_n8n'@'{n8n_ip}' IDENTIFIED BY '{password}' REQUIRE SSL; "
+          f"REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'noctua_n8n'@'{n8n_ip}'; "
+          f"GRANT SELECT, INSERT, UPDATE, DELETE ON NOCTUA.* TO 'noctua_n8n'@'{n8n_ip}';")
+    for host in mysql("SELECT Host FROM mysql.user WHERE User='noctua_n8n';").splitlines():
+        if host != n8n_ip and re.fullmatch(r'[0-9.%]+|localhost', host):
+            mysql(f"DROP USER 'noctua_n8n'@'{host}';")
+    if config.get('mysql_ca_parameter'):
+        # Only the public CA is distributed; the server private key stays on MySQL.
+        ca = mysql_ca_certificate(Path('/var/lib/mysql/ca.pem').read_text())
+        aws(config, 'ssm', 'put-parameter', '--name', config['mysql_ca_parameter'],
+            '--type', 'String', '--value=' + ca, '--overwrite')
+    print('n8n MySQL writer prepared: noctua_n8n, database NOCTUA, TLS required')
+
+
+def install_mysql_credential(config):
+    credential_id = config.get('mysql_credential_id', MYSQL_CREDENTIAL_ID)
+    if not isinstance(credential_id, str) or not re.fullmatch(r'[A-Za-z0-9_.:/-]+', credential_id):
+        raise ValueError('Invalid mysql_credential_id')
+    host = str(ipaddress.IPv4Address(config['database_private_ip']))
+    password = db_password({**config, 'db_password_parameter': config['writer_password_parameter']})
+    ca = mysql_ca_certificate(
+        aws(config, 'ssm', 'get-parameter', '--name', config['mysql_ca_parameter'])['Parameter']['Value'])
+    api = n8n_api(config, config['n8n_api_key_parameter'])
+    path = '/credentials/' + quote(credential_id, safe='')
+    existing = api('GET', path, missing_ok=True)
+    payload = {
+        'name': MYSQL_CREDENTIAL_NAME, 'type': 'mySql',
+        'data': {'host': host, 'port': 3306, 'database': 'NOCTUA',
+                 'user': 'noctua_n8n', 'password': password, 'ssl': True,
+                 'caCertificate': ca, 'connectTimeout': 15000, 'sshTunnel': False},
+    }
+    if existing is not None:
+        if existing.get('type') != 'mySql' or existing.get('name') != MYSQL_CREDENTIAL_NAME:
+            raise RuntimeError('MySQL credential ID is already used by another credential')
+        result = api('PATCH', path, payload)
+    else:
+        result = api('POST', '/credentials', {**payload, 'id': credential_id})
+    if result.get('id') != credential_id:
+        raise RuntimeError('n8n returned an unexpected MySQL credential ID')
+    tested = api('POST', path + '/test')
+    if tested.get('status') != 'OK':
+        # The driver response can contain connection details; keep SSM output generic.
+        raise RuntimeError('MySQL credential created but connection test failed; check MySQL/TLS/network in n8n')
+    print('MySQL credential created/updated and connection tested: ' + credential_id)
+
+
+def proposal_workflow_body(workflow, proposal):
+    # Work on a copy: the export is also used for diagnostics/reconciliation.
+    body = json.loads(json.dumps({key: workflow[key] for key in ('nodes', 'connections')}))
+    body.update(name='Noctua - Propostas (deploy SSM)', settings={'executionOrder': 'v1'})
+    overrides = {
+        'Upload a file': ('bucketName', 'bucket'),
+        'START Textract': ('function', 'start_function'),
+        'GET Text': ('function', 'get_text_function'),
+    }
+    for node in body['nodes']:
+        if node['name'] in overrides:
+            target, setting = overrides[node['name']]
+            node['parameters'][target] = proposal[setting]
+        for kind, credential in node.get('credentials', {}).items():
+            setting = 'bedrock_credential_id' if 'AwsBedrock' in node['type'] else {
+                'aws': 'aws_credential_id', 'pineconeApi': 'pinecone_credential_id',
+                'mySql': 'mysql_credential_id',
+            }.get(kind)
+            value = proposal.get(setting) if setting else None
+            if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_.:/-]+', value):
+                raise ValueError(f'Configure n8n_proposal.{setting or kind} for node {node["name"]}')
+            credential.update(id=value)
+            credential.pop('name', None)
+    return body
+
+
 def pull_image(config, image):
     if not re.fullmatch(r'docker\.io/[a-z0-9_-]+/[a-z0-9_.-]+@sha256:[0-9a-f]{64}', image):
         raise ValueError('Use a Docker Hub image pinned by sha256 digest')
@@ -260,6 +400,100 @@ def fetch(base, path, server_name=None):
     if server_name:
         args += ['--resolve', f'{server_name}:443:127.0.0.1']
     return run(*args, base + path, timeout=50).stdout
+
+
+def probe_proposal_route(base, server_name=None, registration_timeout=0):
+    # Deliberately omit the PDF: prove the published workflow is reached without running AWS or Pinecone.
+    args = ['curl', '--silent', '--show-error', '--max-time', '15', '--noproxy', '*',
+            '-w', '\n%{http_code}', '-F', 'quantidadeConsultores=1']
+    if server_name:
+        args += ['--resolve', f'{server_name}:443:127.0.0.1']
+    deadline = time.monotonic() + registration_timeout
+    while True:
+        body, _, status = run(*args, base + PROPOSAL_PATH, timeout=20).stdout.rpartition('\n')
+        if status == '400':
+            try:
+                if json.loads(body).get('message') == 'Envie um único arquivo PDF no campo pdf.':
+                    return
+            except (ValueError, AttributeError):
+                pass
+        # Activation can return before n8n finishes registering the production webhook.
+        # Only that transient 404 is retried; other responses still fail validation.
+        remaining = deadline - time.monotonic()
+        if status != '404' or remaining <= 0:
+            raise RuntimeError(f'Proposal webhook did not return the expected validation response (HTTP {status})')
+        time.sleep(min(2, remaining))
+
+
+def n8n_api(config, api_key_parameter):
+    run('docker', 'update', '--restart', 'unless-stopped', 'n8n')
+    run('docker', 'start', 'n8n')
+    if not shutil.which('aws'):
+        run('apt-get', 'update')
+        run('apt-get', 'install', '-y', 'awscli')
+    result = run('aws', 'ssm', 'get-parameter', '--name', api_key_parameter,
+                 '--with-decryption', '--region', config['region'], '--output', 'json')
+    parameter = json.loads(result.stdout)['Parameter']
+    if parameter['Type'] != 'SecureString':
+        raise RuntimeError('n8n API key must be stored as SSM SecureString')
+    api_key = parameter['Value'].strip()
+    if not api_key:
+        raise RuntimeError('n8n API key is empty')
+    opener = build_opener(ProxyHandler({}))
+    deadline = time.monotonic() + 120
+    while True:
+        try:
+            with opener.open(Request('http://127.0.0.1:5678/healthz/readiness'), timeout=5) as response:
+                if json.load(response).get('status') == 'ok':
+                    break
+        except (OSError, ValueError):
+            pass
+        if time.monotonic() >= deadline:
+            raise RuntimeError('n8n is not ready; inspect its container logs on the instance')
+        time.sleep(2)
+
+    def api(method, path, payload=None, missing_ok=False):
+        data = json.dumps(payload).encode() if payload is not None else None
+        request = Request('http://127.0.0.1:5678/api/v1' + path, data=data, method=method,
+                          headers={'X-N8N-API-KEY': api_key, 'Content-Type': 'application/json'})
+        try:
+            with opener.open(request, timeout=30) as response:
+                return json.load(response)
+        except HTTPError as error:
+            if missing_ok and error.code == 404:
+                return None
+            raise RuntimeError(f'n8n API {method} {path.split("?")[0]} failed (HTTP {error.code})') from None
+    return api
+
+
+def deploy_proposal(config, source):
+    # Validate mappings before contacting/updating the installed workflow.
+    workflow = json.loads(source.read_text(encoding='utf-8-sig'))
+    body = proposal_workflow_body(workflow, config['n8n_proposal'])
+    api = n8n_api(config, config['n8n_proposal']['api_key_parameter'])
+    matches = []
+    cursor = None
+    while True:
+        query = {'limit': 100, 'name': body['name']}
+        if cursor:
+            query['cursor'] = cursor
+        page = api('GET', '/workflows?' + urlencode(query))
+        matches.extend(workflow for workflow in page['data'] if workflow['name'] == body['name'])
+        cursor = page.get('nextCursor')
+        if not cursor:
+            break
+    if len(matches) > 1:
+        raise RuntimeError('More than one workflow is named Noctua - Propostas (deploy SSM)')
+    if matches:
+        workflow_path = '/workflows/' + quote(matches[0]['id'], safe='')
+        current = api('PUT', workflow_path, body)
+    else:
+        current = api('POST', '/workflows', body)
+        workflow_path = '/workflows/' + quote(current['id'], safe='')
+    # Activate the version just written (n8n 2.x); do not restart or replace the running instance.
+    api('POST', workflow_path + '/activate', {'versionId': current['versionId']})
+    probe_proposal_route('http://127.0.0.1:5678', registration_timeout=60)
+    print(f'Proposal workflow published and webhook validated: {current["id"]}')
 
 
 def smoke(config, component):
@@ -284,6 +518,8 @@ def smoke(config, component):
             content_type = run(*args, base + script).stdout.strip().split(';')[0]
             if content_type not in {'application/javascript', 'text/javascript'}:
                 raise RuntimeError('Frontend JavaScript bundle has an invalid MIME type')
+        if config.get('n8n_private_ip'):
+            probe_proposal_route(base, server)
     routes = JDBC_ROUTES + (ATHENA_ROUTES if config['athena_enabled'] else [])
     for route in routes:
         result = json.loads(fetch(base, '/api/dashboard/' + route, server))
@@ -317,14 +553,33 @@ def backend_options(config):
     return ['--env-file', str(env), '--memory', memory, '-p', '8080:8080']
 
 
-def nginx_configuration(upstream, server_name='_', tls=False):
+def nginx_configuration(upstream, server_name='_', tls=False, n8n_ip=''):
     ipaddress.IPv4Address(upstream)
     if not re.fullmatch(r'[a-zA-Z0-9_.-]+', server_name):
         raise ValueError('Invalid frontend server_name')
+    proposal = 'return 503;'
+    origin_scheme = ''
+    if n8n_ip:
+        ipaddress.IPv4Address(n8n_ip)
+        origin_scheme = 'map $http_x_forwarded_proto $proposal_scheme { default $scheme; https https; }\n'
+        proposal = f'''
+        if ($request_method != POST) {{ return 405; }}
+        set $proposal_origin $http_origin;
+        if ($http_origin = "$proposal_scheme://$http_host") {{ set $proposal_origin ""; }}
+        if ($proposal_origin != "") {{ return 403; }}
+        client_max_body_size 11m;
+        proxy_pass http://{n8n_ip}:5678{PROPOSAL_PATH};
+        proxy_set_header Origin "";
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 60s;
+'''
     locations = f'''
     root /usr/share/nginx/html;
     index index.html;
     location = /healthz {{ default_type text/plain; return 200 'ok'; }}
+    location = {PROPOSAL_PATH} {{ {proposal} }}
+    location ^~ /webhook/ {{ return 404; }}
+    location ^~ /webhook-test/ {{ return 404; }}
     location /api/ {{
         proxy_pass http://{upstream}:8080;
         proxy_set_header Host $host;
@@ -347,8 +602,8 @@ def nginx_configuration(upstream, server_name='_', tls=False):
     }}
 '''
     if not tls:
-        return f'server {{ listen 8080; server_name {server_name};\n{locations}\n}}\n'
-    return f'''server {{
+        return f'{origin_scheme}server {{ listen 8080; server_name {server_name};\n{locations}\n}}\n'
+    return f'''{origin_scheme}server {{
     listen 8080;
     server_name {server_name};
     location = /healthz {{ default_type text/plain; return 200 'ok'; }}
@@ -418,7 +673,8 @@ def frontend_options(config):
         write_private(directory / 'private-key.pem', certificate['private_key_pem'])
         options += ['-p', '443:8443', '-v', f'{directory}:/etc/noctua-tls:ro']
     path = ROOT / 'frontend.conf'
-    write_private(path, nginx_configuration(config['backend_private_ip'], config['server_name'], tls))
+    write_private(path, nginx_configuration(config['backend_private_ip'], config['server_name'], tls,
+                                            config.get('n8n_private_ip', '')))
     options += ['-v', f'{path}:/etc/nginx/conf.d/default.conf:ro',
                 '-v', f'{ROOT / "frontend-assets"}:/usr/share/nginx/html/assets:ro']
     return options
@@ -483,7 +739,8 @@ def deploy(config, component):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['database', 'backend', 'frontend-assets', 'frontend', 'backup', 'verify-backend', 'verify-frontend'])
+    parser.add_argument('action', choices=['database', 'backend', 'frontend-assets', 'frontend', 'backup',
+                                          'n8n-proposal', 'proposal-database', 'n8n-mysql', 'verify-backend', 'verify-frontend'])
     parser.add_argument('config', type=Path)
     args = parser.parse_args()
     if os.geteuid() != 0:
@@ -497,10 +754,16 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if args.action == 'backup':
             backup(config)
+        elif args.action == 'n8n-proposal':
+            deploy_proposal(config, Path(__file__).with_name('proposal.json'))
+        elif args.action == 'n8n-mysql':
+            install_mysql_credential(config)
         else:
             wait_bootstrap()
             if args.action == 'database':
                 bootstrap_database(config, Path(__file__).with_name('schema.sql'))
+            elif args.action == 'proposal-database':
+                prepare_proposal_database(config)
             elif args.action == 'frontend-assets':
                 prepare_frontend_assets(config)
             elif args.action.startswith('verify-'):

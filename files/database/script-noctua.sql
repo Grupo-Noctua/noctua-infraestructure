@@ -7,10 +7,12 @@ USE NOCTUA;
 
 CREATE TABLE Processamento (
     id_processamento INT AUTO_INCREMENT PRIMARY KEY,
+    execution_id VARCHAR(191) NULL,
     quantidade_consultores INT NOT NULL,
     senioridades_selecionadas JSON NULL,
     nome_arquivo_pdf VARCHAR(255) NULL,
-    dt_processamento DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    dt_processamento DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uq_processamento_execution (execution_id)
 );
 
 CREATE TABLE Processamento_Log_JSON (

@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
 
-from test_application import ROOT, WorkflowTests
+from test_application import ROOT, WorkflowTests, proposal_configuration
 
 
 def xml_response(action, data, error=False):
@@ -44,6 +44,7 @@ def main():
     parser.add_argument('--temp-dir', type=Path)
     parser.add_argument('--scenario', choices=['create', 'update', 'unchanged'], default='create')
     parser.add_argument('--http', action='store_true', help='Exercise real HTTP transport against local fixtures')
+    parser.add_argument('--proposal', action='store_true', help='Include private n8n discovery and proposal deployment')
     args = parser.parse_args()
     fixture = WorkflowTests()
     workflow = json.loads((ROOT / 'application-n8n-noctua.json').read_text(encoding='utf-8'))
@@ -69,6 +70,20 @@ def main():
         'frontends': xml_response('DescribeAutoScalingGroups',
             fixture.asg_response()['DescribeAutoScalingGroupsResponse']['DescribeAutoScalingGroupsResult']),
     }
+    if args.proposal:
+        analytics = {
+            'GlueDatabaseName': 'noctua_analytics', 'AthenaWorkGroupName': 'existing-workgroup',
+            'N8nInstanceId': 'i-' + 'f' * 17, 'N8nPrivateIp': '10.0.2.50',
+            'N8nSecurityGroupId': 'sg-' + 'f' * 17,
+        }
+        responses['analytics'] = xml_response('DescribeStacks', {'Stacks': {'member': {
+            'StackStatus': 'CREATE_COMPLETE',
+            'Outputs': {'member': [{'OutputKey': key, 'OutputValue': value} for key, value in analytics.items()]}}}})
+        deployed = fixture.asg_stack()
+        deployed['Outputs']['member'].append({'OutputKey': 'N8nSecurityGroupId',
+                                               'OutputValue': analytics['N8nSecurityGroupId']})
+        for phase in ['stack', 'collect']:
+            responses[phase] = xml_response('DescribeStacks', {'Stacks': {'member': deployed}})
     if args.scenario != 'create':
         responses['inspect'] = xml_response('DescribeStacks', {'Stacks': {'member': fixture.asg_stack()}})
     if args.scenario == 'unchanged':
@@ -125,13 +140,14 @@ return [{json: {statusCode: 200, body: {CommandId: $json.commandId,
     workflow['nodes'].append({
         'id': 'assert-offline-smoke', 'name': 'Assert offline result',
         'type': 'n8n-nodes-base.code', 'typeVersion': 2, 'position': [2400, 820],
-        'parameters': {'jsCode': 'const action = ' + json.dumps(args.scenario.upper()) + """;
+        'parameters': {'jsCode': 'const proposal = ' + json.dumps(args.proposal) + '; const action = ' + json.dumps(args.scenario.upper()) + """;
 if ($json.status !== 'DEPLOY_VALIDATED' || $json.infrastructure.action !== action ||
-    $json.frontendUrl !== 'http://noctua-alb.us-east-1.elb.amazonaws.com' || $json.components.length !== 6 ||
-    new Set($json.components.map(item => item.instanceId)).size !== 4 ||
+    $json.frontendUrl !== 'http://noctua-alb.us-east-1.elb.amazonaws.com' || $json.components.length !== (proposal ? 9 : 6) ||
+    new Set($json.components.map(item => item.instanceId)).size !== (proposal ? 5 : 4) ||
     $json.components.some(item => item.pollCount !== 2 || item.status !== 'Success')) {
   throw new Error('Offline workflow result is incorrect');
 }
+if (proposal && $json.components.slice(0, 5).map(item => item.component).join(',') !== 'database,proposal-database,n8n-mysql,n8n-proposal,backend') throw new Error('Database and tested MySQL credential must precede publication');
 return [{json: {smokeCheck: 'PASSED', components: $json.components.map(item => item.component)}}];
 """}})
     workflow['connections']['Deployment result'] = {
@@ -142,11 +158,18 @@ return [{json: {smokeCheck: 'PASSED', components: $json.components.map(item => i
         paths = {'application.local.json': root / 'application.local.json',
                  'application.yaml': root / 'application.yaml',
                  'remote_application.py': root / 'scripts/remote_application.py',
-                 'script-noctua.sql': root / 'database/script-noctua.sql'}
-        for name, content in fixture.input_files().items():
+                 'script-noctua.sql': root / 'database/script-noctua.sql',
+                 'proposal.json': root / 'proposal.json'}
+        files = fixture.input_files()
+        if args.proposal:
+            files['proposal.json'] = (ROOT / 'Workflow - Textract.json').read_text(encoding='utf-8')
+        for name, content in files.items():
             if name == 'application.local.json':
                 config = json.loads(content)
                 config['frontend_image_b'] = 'docker.io/noctua/frontend@sha256:' + 'c' * 64
+                if args.proposal:
+                    config['n8n_proposal'] = proposal_configuration()
+                    config['n8n_proposal']['mysql_credential_id'] = 'offline-mysql'
                 content = json.dumps(config)
             paths[name].parent.mkdir(parents=True, exist_ok=True)
             paths[name].write_text(content, encoding='utf-8')

@@ -16,5 +16,6 @@
   "tls_parameter": "",
   "server_name": "_",
   "athena_enabled": true,
+  "n8n_proposal": null,
   "backend_memory": "768m"
 }

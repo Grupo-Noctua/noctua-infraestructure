@@ -18,6 +18,9 @@ def main():
     parser.add_argument('--release', required=True)
     parser.add_argument('--frontend-variants', action='store_true',
                         help='Build frontend A (blue) and B (orange) for the load balancer')
+    parser.add_argument('--frontend-only', action='store_true', help='Keep the current backend image')
+    parser.add_argument('--update-config', type=Path,
+                        help='Write published digests into this application config after every push succeeds')
     parser.add_argument('--build-only', action='store_true', help='Build and verify without pushing to Docker Hub')
     parser.add_argument('--backend', type=Path, default=Path(__file__).resolve().parents[2] / 'noctua-backend')
     parser.add_argument('--frontend', type=Path, default=Path(__file__).resolve().parents[2] / 'noctua-frontend')
@@ -28,9 +31,13 @@ def main():
         raise ValueError('Use a release identifier rather than latest')
     if args.frontend_variants and len(args.release) > 123:
         raise ValueError('Release tag must allow the -base and -b suffixes')
+    if args.update_config:
+        if args.build_only:
+            raise ValueError('--update-config requires publishing; remove --build-only')
+        json.loads(args.update_config.read_text(encoding='utf-8-sig'))
     # Test/build both before publishing either. EC2 AMIs in application.yaml are amd64.
     images = {}
-    for component in ['backend', 'frontend']:
+    for component in (['frontend'] if args.frontend_only else ['backend', 'frontend']):
         image = f'docker.io/{args.namespace}/noctua-{component}:{args.release}'
         source = getattr(args, component).resolve()
         base = image + '-base' if component == 'frontend' and args.frontend_variants else image
@@ -62,7 +69,16 @@ def main():
             raise RuntimeError(f'Could not identify published digest for {component}')
         key = 'frontend_image_b' if component == 'frontend_b' else f'{component}_image'
         references[key] = 'docker.io/' + matches[0].removeprefix('docker.io/')
-    print('\nCopy these immutable references into application.local.json:')
+    if args.update_config:
+        # Re-read to preserve configuration edited while images were building.
+        config = json.loads(args.update_config.read_text(encoding='utf-8-sig'))
+        config.update(references)
+        if not args.frontend_variants:
+            config['frontend_image_b'] = ''
+        args.update_config.write_text(json.dumps(config, indent=2) + '\n', encoding='utf-8')
+        print('\nPublished immutable references saved in application config:')
+    else:
+        print('\nCopy these immutable references into application.local.json:')
     print(json.dumps(references, indent=2))
 
 

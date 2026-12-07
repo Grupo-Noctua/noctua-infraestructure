@@ -36,7 +36,55 @@ def configuration():
     return data
 
 
+def proposal_configuration():
+    return {
+        'api_key_parameter': '/noctua/n8n/api-key',
+        'aws_credential_id': 'aws-target', 'bedrock_credential_id': 'bedrock-target',
+        'pinecone_credential_id': 'pinecone-target', 'bucket': 'proposal-test',
+        'start_function': 'arn:aws:lambda:us-east-1:123456789012:function:start',
+        'get_text_function': 'arn:aws:lambda:us-east-1:123456789012:function:get',
+    }
+
+
 class ApplicationTests(unittest.TestCase):
+    def test_proposal_deploy_requires_named_credentials_and_private_compute_outputs(self):
+        config = {**configuration(), 'n8n_proposal': proposal_configuration()}
+        application.validate_config(config, images=True)
+        with self.assertRaisesRegex(ValueError, 'n8n_proposal.bucket'):
+            application.validate_config({**config, 'n8n_proposal': {**config['n8n_proposal'], 'bucket': ''}})
+        with self.assertRaisesRegex(ValueError, 'compute-n8n-plan'):
+            application.proposal_target({'StackStatus': 'CREATE_COMPLETE', 'Outputs': []})
+        template = load_template((ROOT / 'files/application.yaml').read_text())
+        rule = template['Resources']['N8nIngress']['Properties']
+        self.assertEqual(rule['SourceSecurityGroupId'], {'Ref': 'FrontendSecurityGroup'})
+        self.assertEqual(rule['FromPort'], 5678)
+
+    def test_proposal_api_key_is_fetched_only_on_n8n_and_upload_precedes_frontends(self):
+        config = {**configuration(), 'n8n_proposal': proposal_configuration()}
+        remote_config = {**configuration(), 'n8n_private_ip': '10.0.2.50', 'database_private_ip': '10.0.3.10'}
+        remote_config.pop('n8n_proposal')
+        out = {'DatabaseInstanceId': 'i-' + 'a' * 17, 'BackendInstanceId': 'i-' + 'b' * 17,
+               'FrontendInstanceIds': 'i-' + 'c' * 17, 'N8nInstanceId': 'i-' + 'd' * 17}
+        with patch.object(application, 'deployment_context', return_value=(remote_config, out)):
+            request = application.deployment_request(config, application.DEFAULT_SCHEMA)
+        steps = request['steps']
+        self.assertEqual([step['component'] for step in steps[:5]],
+                         ['database', 'proposal-database', 'n8n-mysql', 'n8n-proposal', 'backend'])
+        self.assertEqual([step['instanceId'] for step in steps[:4]],
+                         [out['DatabaseInstanceId']] * 2 + [out['N8nInstanceId']] * 2)
+        for step in steps:
+            self.assertLess(len(json.dumps(step).encode()), 60000)
+        for step in steps:
+            context = json.loads(base64.b64decode(step['commands'][7].split("'")[3]))
+            if step['component'] == 'n8n-proposal':
+                self.assertEqual(context['n8n_proposal']['mysql_credential_id'], 'noctua-mysql')
+                continue
+            self.assertNotIn('n8n_proposal', context)
+            self.assertEqual(context['n8n_private_ip'], '10.0.2.50')
+        package = base64.b64decode(steps[3]['commands'][4].split("'")[3])
+        with tarfile.open(fileobj=io.BytesIO(package), mode='r:gz') as archive:
+            self.assertEqual(json.load(archive.extractfile('proposal.json'))['name'], 'Workflow - Textract')
+
     def test_mysql_restarts_when_runtime_network_configuration_is_stale(self):
         with patch.object(remote, 'mysql', side_effect=['127.0.0.1\t0', '0.0.0.0\t1']), \
                 patch.object(remote, 'MYSQL_NETWORK_CONFIG') as network_config, \
@@ -90,6 +138,23 @@ class ApplicationTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'frontend check failed'):
                 publish_images.main()
         self.assertFalse(any(args[:2] == ('docker', 'push') for args in commands))
+
+    def test_partial_publication_keeps_deployment_digests_unchanged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'application.json'
+            original = json.dumps(configuration())
+            path.write_text(original)
+            def command(*args):
+                if args[:2] == ('docker', 'push') and args[-1].endswith('-b'):
+                    raise RuntimeError('push denied')
+            metadata = [{'RepoDigests': ['docker.io/noctua/noctua-frontend@sha256:' + 'e' * 64]}]
+            with patch.object(sys, 'argv', ['publish_images.py', '--namespace', 'noctua', '--release', 'test',
+                                           '--frontend-only', '--frontend-variants', '--update-config', str(path)]), \
+                    patch.object(publish_images, 'command', side_effect=command), \
+                    patch.object(publish_images.subprocess, 'check_output', return_value=json.dumps(metadata)):
+                with self.assertRaisesRegex(RuntimeError, 'push denied'):
+                    publish_images.main()
+            self.assertEqual(path.read_text(), original)
 
     def test_publication_outputs_alternate_config_key(self):
         def metadata(args, **kwargs):
@@ -385,7 +450,8 @@ const helpers = {getBinaryDataBuffer: async (index) => Buffer.from(entries[index
                        FrontendLoadBalancerDnsName='noctua-alb.us-east-1.elb.amazonaws.com')
         # Keep this fixture aligned with the real CloudFormation output contract.
         template = load_template((ROOT / 'files/application.yaml').read_text())
-        self.assertEqual(set(outputs), set(template['Outputs']))
+        self.assertEqual(set(outputs), {key for key, value in template['Outputs'].items()
+                                        if 'Condition' not in value})
         data['Outputs']['member'] = [{'OutputKey': key, 'OutputValue': value} for key, value in outputs.items()]
         return data
 
@@ -403,6 +469,86 @@ const helpers = {getBinaryDataBuffer: async (index) => Buffer.from(entries[index
         result = self.infra(state, {'Stacks': {'member': self.asg_stack()}})
         self.assertNotIn('error', result, result)
         return result[0]['json']
+
+    def test_proposal_workflow_loads_source_and_deploys_before_frontend(self):
+        files = self.input_files()
+        config = {**configuration(), 'n8n_proposal': proposal_configuration()}
+        files['application.local.json'] = json.dumps(config)
+        result = self.run_code('Load deployment inputs', files=files)
+        self.assertIn('Missing proposal.json', result['error'])
+        files['proposal.json'] = application.PROPOSAL_WORKFLOW.read_text(encoding='utf-8')
+        loaded = self.run_code('Load deployment inputs', files=files)
+        self.assertNotIn('error', loaded, loaded)
+        state = self.asg_ready_state()
+        for key in ['config', 'packageBase64', 'packageSha256']:
+            state[key] = loaded[0]['json'][key]
+        state['analytics'].update(N8nInstanceId='i-' + 'f' * 17, N8nPrivateIp='10.0.2.50',
+                                  N8nSecurityGroupId='sg-' + 'f' * 17)
+        result = self.run_code('Build deployment request', state)
+        self.assertNotIn('error', result, result)
+        steps = result[0]['json']['steps']
+        self.assertEqual([step['component'] for step in steps[:5]],
+                         ['database', 'proposal-database', 'n8n-mysql', 'n8n-proposal', 'backend'])
+        self.assertEqual(steps[3]['instanceId'], state['analytics']['N8nInstanceId'])
+        contexts = [json.loads(base64.b64decode(step['commands'][7].split("'")[3])) for step in steps]
+        self.assertTrue(contexts[1]['initialize_writer_secret'])
+        self.assertEqual(contexts[2]['writer_password_parameter'], contexts[1]['writer_password_parameter'])
+        self.assertEqual(contexts[3]['n8n_proposal']['mysql_credential_id'], 'noctua-mysql')
+        cli_remote = {**config, 'n8n_private_ip': '10.0.2.50',
+                      'database_private_ip': state['applicationOutputs']['DatabasePrivateIp']}
+        out = {**state['applicationOutputs'], 'N8nInstanceId': state['analytics']['N8nInstanceId'],
+               'FrontendInstanceIds': ','.join(state['frontendInstanceIds'])}
+        with patch.object(application, 'deployment_context', return_value=(cli_remote, out)):
+            cli = application.deployment_request(config, application.DEFAULT_SCHEMA)
+        for index in (1, 2, 3):
+            cli_step = cli['steps'][index]
+            self.assertEqual(cli_step['component'], steps[index]['component'])
+            self.assertEqual(cli_step['instanceId'], steps[index]['instanceId'])
+            self.assertEqual(json.loads(base64.b64decode(cli_step['commands'][7].split("'")[3])), contexts[index])
+        self.check_deployment_loop(state, [step['component'] for step in steps])
+        # A failed credential test must stop before publishing or deploying the UI.
+        pending = result[0]['json']
+        pending['stepIndex'] = 2
+        pending = self.run_code('Select step', pending)[0]['json']
+        pending['commandId'] = 'test-mysql-command'
+        failed = self.run_code('Evaluate command result', {'statusCode': 200, 'body': {
+            'Status': 'Failed', 'ResponseCode': 1, 'StandardErrorContent': 'connection test failed',
+        }}, pending)
+        self.assertIn('n8n-mysql failed', failed['error'])
+        self.assertIn('error', self.run_code('Advance step', pending))
+        for step in steps:
+            self.assertLess(len(json.dumps(step).encode()), 60000)
+        ready = self.run_code('Prepare infrastructure request', {**state, 'phase': 'plan'})[0]['json']
+        query = parse_qs(ready['api']['body'])
+        self.assertEqual(query['Parameters.member.6.ParameterValue'], ['sg-' + 'f' * 17])
+        state.update(phase='online', instanceIds=['i-' + 'f' * 17], onlineIds=[])
+        self.assertFalse(self.infra({**state, 'ready': False}, {'InstanceInformationList': []})[0]['json']['ready'])
+
+    def test_mysql_credential_survives_n8n_config_filter_and_ssm_packaging(self):
+        files = self.input_files()
+        files['proposal.json'] = application.PROPOSAL_WORKFLOW.read_text(encoding='utf-8')
+        proposal = {**proposal_configuration(), 'mysql_credential_id': 'mysql-private'}
+        config = {**configuration(), 'n8n_proposal': proposal}
+        files['application.local.json'] = json.dumps(config)
+        loaded = self.run_code('Load deployment inputs', files=files)
+        self.assertNotIn('error', loaded, loaded)
+        self.assertEqual(loaded[0]['json']['config']['n8n_proposal'], proposal)
+        state = self.asg_ready_state()
+        for key in ['config', 'packageBase64', 'packageSha256']:
+            state[key] = loaded[0]['json'][key]
+        state['analytics'].update(N8nInstanceId='i-' + 'f' * 17, N8nPrivateIp='10.0.2.50')
+        result = self.run_code('Build deployment request', state)
+        self.assertNotIn('error', result, result)
+        commands = result[0]['json']['steps'][3]['commands']
+        context = json.loads(base64.b64decode(commands[7].split("'")[3]))
+        self.assertEqual(context['n8n_proposal']['mysql_credential_id'], 'mysql-private')
+        credential_commands = result[0]['json']['steps'][2]['commands']
+        credential_context = json.loads(base64.b64decode(credential_commands[7].split("'")[3]))
+        self.assertEqual(credential_context['mysql_credential_id'], 'mysql-private')
+        for invalid in ['', None, {'password': 'not-an-id'}]:
+            config['n8n_proposal']['mysql_credential_id'] = invalid
+            files['application.local.json'] = json.dumps(config)
+            self.assertIn('mysql_credential_id', self.run_code('Load deployment inputs', files=files)['error'])
 
     def asg_ready_state(self):
         state = self.infra(self.asg_state(), self.asg_response())[0]['json']
@@ -507,12 +653,14 @@ const helpers = {getBinaryDataBuffer: async (index) => Buffer.from(entries[index
             self.assertEqual(query['ChangeSetType'], ['UPDATE' if exists else 'CREATE'])
             self.assertEqual(query['ClientToken'], [state['runToken']])
             self.assertEqual(query['TemplateBody'], [self.input_files()['application.yaml']])
+            self.assertEqual(query['Parameters.member.6.ParameterKey'], ['N8nSecurityGroupId'])
+            self.assertEqual(query['Parameters.member.6.ParameterValue'], ['disabled'])
             if exists:
-                self.assertEqual(query['Parameters.member.6.ParameterKey'], ['DatabaseVolumeSize'])
-                self.assertEqual(query['Parameters.member.6.UsePreviousValue'], ['true'])
-                self.assertEqual(query['Parameters.member.7.ParameterKey'], ['UbuntuAmi'])
+                self.assertEqual(query['Parameters.member.7.ParameterKey'], ['DatabaseVolumeSize'])
+                self.assertEqual(query['Parameters.member.7.UsePreviousValue'], ['true'])
+                self.assertEqual(query['Parameters.member.8.ParameterKey'], ['UbuntuAmi'])
             else:
-                self.assertNotIn('Parameters.member.6.ParameterKey', query)
+                self.assertNotIn('Parameters.member.7.ParameterKey', query)
             state = self.infra(state, {'Id': 'changeset-id', 'StackId': 'stack-id'})[0]['json']
             self.assertEqual(state['phase'], 'changeset')
             self.assertEqual(state['waitSeconds'], 10)

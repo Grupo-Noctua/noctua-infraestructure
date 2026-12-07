@@ -4,7 +4,7 @@ Description: Compute layer (EC2 + Lambdas + Glue + Athena/Glue Catalog for Grafa
 Parameters:
   KeyPairName:
     Type: AWS::EC2::KeyPair::KeyName
-    Default: noctua-key
+    Default: vockey
     Description: Nome da Key Pair para acesso SSH nas instâncias EC2
 
 Resources:
@@ -130,6 +130,12 @@ Resources:
           systemctl enable docker
           docker run -d -p 3000:3000 --name grafana grafana/grafana:12.4.3
       
+  N8nSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Noctua n8n private service
+      VpcId: !ImportValue VPC-ID
+
   EC2N8N:
     Type: AWS::EC2::Instance
     Properties:
@@ -138,7 +144,7 @@ Resources:
       ImageId: !Sub "{{resolve:ssm:/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id}}"
       SubnetId: !ImportValue PRIVATE-BACKEND
       SecurityGroupIds:
-        - !ImportValue SG-ID
+        - !Ref N8nSecurityGroup
       IamInstanceProfile: LabInstanceProfile
       Tags:
         - Key: Name
@@ -148,10 +154,16 @@ Resources:
           #!/bin/bash
           set -e
           apt update -y
-          apt install -y docker.io
+          apt install -y awscli curl docker.io python3
           systemctl start docker
           systemctl enable docker
-          docker run -d -p 5678:5678 --name n8n n8nio/n8n
+          if ! snap list amazon-ssm-agent >/dev/null 2>&1; then
+            snap install amazon-ssm-agent --classic
+          fi
+          snap start --enable amazon-ssm-agent
+          docker volume create noctua-n8n-data
+          docker run -d --restart unless-stopped -p 5678:5678 --name n8n \
+            -v noctua-n8n-data:/home/node/.n8n docker.n8n.io/n8nio/n8n:2.45.7
 
   # The application's MySQL instance is now declared in application.yaml.
   # For an existing stack, retire the legacy EC2 only after validating the new
@@ -161,6 +173,146 @@ Resources:
   ############################################################
   # Lambdas (processamento)
   ############################################################
+
+  StartTextractLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: start-textract
+      Runtime: nodejs22.x
+      Handler: index.handler
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+      Timeout: 60
+      MemorySize: 256
+      Environment:
+        Variables:
+          PROPOSALS_BUCKET: !ImportValue BronzeBucketName
+      Code:
+        # CloudFormation writes inline Node.js code to index.js (CommonJS).
+        ZipFile: |
+          const { TextractClient, StartDocumentTextDetectionCommand } = require("@aws-sdk/client-textract");
+
+          const textract = new TextractClient({});
+
+          exports.handler = async (event) => {
+            const bucket = event?.bucket || process.env.PROPOSALS_BUCKET;
+            const key = event?.key;
+
+            if (!bucket || !key) {
+              return {
+                statusCode: 400,
+                body: JSON.stringify({ error: "Missing required fields: bucket, key" }),
+              };
+            }
+            if (bucket !== process.env.PROPOSALS_BUCKET) {
+              return {
+                statusCode: 400,
+                body: JSON.stringify({ error: "Proposals must use the bronze bucket" }),
+              };
+            }
+
+            const cmd = new StartDocumentTextDetectionCommand({
+              DocumentLocation: { S3Object: { Bucket: bucket, Name: key } },
+            });
+            const resp = await textract.send(cmd);
+
+            return {
+              statusCode: 200,
+              body: JSON.stringify({
+                jobId: resp.JobId,
+                status: "IN_PROGRESS",
+                bucket,
+                key,
+              }),
+            };
+          };
+
+  GetTextLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: get-text
+      Runtime: nodejs22.x
+      Handler: index.handler
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+      Timeout: 300
+      MemorySize: 512
+      Code:
+        ZipFile: |
+          const { TextractClient, GetDocumentTextDetectionCommand } = require("@aws-sdk/client-textract");
+
+          const textract = new TextractClient({});
+
+          function collectLinesByPage(blocks = []) {
+            const pages = {};
+            for (const b of blocks) {
+              if (b.BlockType === "LINE" && b.Text) {
+                const p = b.Page || 1;
+                if (!pages[p]) pages[p] = [];
+                pages[p].push(b.Text);
+              }
+            }
+            return pages;
+          }
+
+          exports.handler = async (event) => {
+            const jobId = event?.jobId;
+            if (!jobId) {
+              return {
+                statusCode: 400,
+                body: JSON.stringify({ error: "Missing required field: jobId" }),
+              };
+            }
+
+            let nextToken = undefined;
+            let status = undefined;
+            const allBlocks = [];
+
+            do {
+              const cmd = new GetDocumentTextDetectionCommand({
+                JobId: jobId,
+                NextToken: nextToken,
+                MaxResults: 1000,
+              });
+              const resp = await textract.send(cmd);
+              status = resp.JobStatus;
+
+              if (status === "IN_PROGRESS") {
+                return {
+                  statusCode: 200,
+                  body: JSON.stringify({ jobId, status }),
+                };
+              }
+              if (status === "FAILED") {
+                return {
+                  statusCode: 200,
+                  body: JSON.stringify({
+                    jobId,
+                    status,
+                    message: resp.StatusMessage || "Textract job failed",
+                  }),
+                };
+              }
+
+              if (resp.Blocks?.length) allBlocks.push(...resp.Blocks);
+              nextToken = resp.NextToken;
+            } while (nextToken);
+
+            const linesByPage = collectLinesByPage(allBlocks);
+            const pages = Object.entries(linesByPage)
+              .sort((a, b) => Number(a[0]) - Number(b[0]))
+              .map(([page, lines]) => ({ page: Number(page), lines }));
+            const text = pages.map((p) => p.lines.join("\n")).join("\n\n");
+
+            return {
+              statusCode: 200,
+              body: JSON.stringify({
+                jobId,
+                status,
+                text,
+                pages,
+                blocksCount: allBlocks.length,
+              }),
+            };
+          };
 
   DataProcessingLambda:
     Type: AWS::Lambda::Function
@@ -414,6 +566,36 @@ Resources:
       Prefix: silver/
 
 Outputs:
+  N8nInstanceId:
+    Value: !Ref EC2N8N
+  N8nPrivateIp:
+    Value: !GetAtt EC2N8N.PrivateIp
+  N8nSecurityGroupId:
+    Value: !Ref N8nSecurityGroup
+
+  ProposalsBucketName:
+    Value: !ImportValue BronzeBucketName
+
+  StartTextractLambdaName:
+    Value: !Ref StartTextractLambda
+    Export:
+      Name: StartTextractLambdaName
+
+  StartTextractLambdaArn:
+    Value: !GetAtt StartTextractLambda.Arn
+    Export:
+      Name: StartTextractLambdaArn
+
+  GetTextLambdaName:
+    Value: !Ref GetTextLambda
+    Export:
+      Name: GetTextLambdaName
+
+  GetTextLambdaArn:
+    Value: !GetAtt GetTextLambda.Arn
+    Export:
+      Name: GetTextLambdaArn
+
   DataProcessingLambdaArn:
     Value: !GetAtt DataProcessingLambda.Arn
     Export:

@@ -10,6 +10,7 @@ services:
     volumes:
       - n8n_data:/home/node/.n8n
       - ./files:/files
+      - "./Workflow - Textract.json:/files/proposal.json:ro"
       - ./scripts:/files/scripts:ro
       # Map the repository's database folder into the container so /files/database is available.
       # The previous default (../noctua-backend/database) may not exist and would hide ./files/database.

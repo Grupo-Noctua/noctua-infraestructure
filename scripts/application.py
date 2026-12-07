@@ -23,6 +23,9 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SCHEMA = ROOT / 'files/database/script-noctua.sql'
+PROPOSAL_WORKFLOW = ROOT / 'Workflow - Textract.json'
+PROPOSAL_FIELDS = ('aws_credential_id', 'bedrock_credential_id', 'pinecone_credential_id',
+                   'bucket', 'start_function', 'get_text_function')
 IMAGE_PATTERN = r'docker\.io/[a-z0-9_-]+/[a-z0-9_.-]+@sha256:[0-9a-f]{64}'
 FINAL_STACK_FAILURES = {'ROLLBACK_COMPLETE', 'ROLLBACK_FAILED', 'UPDATE_ROLLBACK_COMPLETE',
                         'UPDATE_ROLLBACK_FAILED', 'CREATE_FAILED', 'UPDATE_FAILED', 'DELETE_FAILED'}
@@ -67,6 +70,18 @@ def validate_config(config, images=False):
         raise ValueError('Invalid server_name')
     if config.get('tls_parameter') and config['server_name'] == '_':
         raise ValueError('TLS requires server_name matching your certificate')
+    proposal = config.get('n8n_proposal')
+    if proposal is not None:
+        if not isinstance(proposal, dict) or not re.fullmatch(
+                r'/[a-zA-Z0-9_./-]+', str(proposal.get('api_key_parameter', ''))):
+            raise ValueError('n8n_proposal.api_key_parameter must name a SecureString in SSM')
+        for key in PROPOSAL_FIELDS:
+            if not isinstance(proposal.get(key), str) or not re.fullmatch(r'[A-Za-z0-9_.:/-]+', proposal[key]):
+                raise ValueError(f'Invalid or missing n8n_proposal.{key}')
+        if 'mysql_credential_id' in proposal and (
+                not isinstance(proposal['mysql_credential_id'], str)
+                or not re.fullmatch(r'[A-Za-z0-9_.:/-]+', proposal['mysql_credential_id'])):
+            raise ValueError('Invalid n8n_proposal.mysql_credential_id')
     if images:
         for key in ['backend_image', 'frontend_image']:
             if not re.fullmatch(IMAGE_PATTERN, config[key]):
@@ -84,6 +99,16 @@ def stack(config, name):
 
 def outputs(data):
     return {entry['OutputKey']: entry['OutputValue'] for entry in data.get('Outputs', [])}
+
+
+def proposal_target(compute):
+    target = outputs(compute)
+    if (compute['StackStatus'] not in {'CREATE_COMPLETE', 'UPDATE_COMPLETE'}
+            or not re.fullmatch(r'i-[0-9a-f]{8,17}', target.get('N8nInstanceId', ''))
+            or not re.fullmatch(r'sg-[0-9a-f]{8,17}', target.get('N8nSecurityGroupId', ''))):
+        raise ValueError('Compute stack must expose the private n8n instance and security group; run compute-n8n-plan')
+    ipaddress.IPv4Address(target.get('N8nPrivateIp', ''))
+    return target
 
 
 def stack_exists(config, name):
@@ -129,7 +154,7 @@ def create_plan(config, name, template, parameters, description):
     raise TimeoutError('CloudFormation change set did not finish')
 
 
-def plan_application(config):
+def plan_application(config, proposal_network=False):
     exports = aws(config, 'cloudformation', 'list-exports')['Exports']
     available = {item['Name'] for item in exports}
     required = {'VPC-ID', 'PUBLIC-SUBNET', 'PRIVATE-BACKEND', 'PRIVATE-DB'}
@@ -141,12 +166,16 @@ def plan_application(config):
         'DatabaseInstanceType': 'database_instance_type',
     }
     parameters = [{'ParameterKey': key, 'ParameterValue': config[value]} for key, value in mapping.items()]
+    n8n_target = proposal_target(stack(config, config['compute_stack_name'])) if (
+        config.get('n8n_proposal') or proposal_network) else {}
+    parameters.append({'ParameterKey': 'N8nSecurityGroupId',
+                       'ParameterValue': n8n_target.get('N8nSecurityGroupId', 'disabled')})
     # Preserve parameters not managed by the config during updates (e.g. enlarged data volume).
     if stack_exists(config, config['stack_name']):
         current = stack(config, config['stack_name'])
         if current['StackStatus'] != 'REVIEW_IN_PROGRESS':
             for parameter in current.get('Parameters', []):
-                if parameter['ParameterKey'] not in mapping:
+                if parameter['ParameterKey'] not in mapping and parameter['ParameterKey'] != 'N8nSecurityGroupId':
                     parameters.append({'ParameterKey': parameter['ParameterKey'], 'UsePreviousValue': True})
     create_plan(config, config['stack_name'], (ROOT / 'files/application.yaml').read_text(), parameters,
                 'Noctua application layer, Docker Hub and instance role credentials')
@@ -221,7 +250,8 @@ def deployment_context(config):
     if data['StackStatus'] not in {'CREATE_COMPLETE', 'UPDATE_COMPLETE'}:
         raise RuntimeError('Application stack must be healthy before deployment')
     out = outputs(data)
-    analytics = outputs(stack(config, config['compute_stack_name'])) if config['athena_enabled'] else {}
+    compute = stack(config, config['compute_stack_name']) if config['athena_enabled'] or config.get('n8n_proposal') else {}
+    analytics = outputs(compute)
     keys = ['region', 'backend_image', 'frontend_image', 'db_password_parameter',
             'dockerhub_credentials_parameter', 'tls_parameter', 'server_name', 'athena_enabled', 'backend_memory']
     remote = {key: config[key] for key in keys}
@@ -236,21 +266,35 @@ def deployment_context(config):
     frontend_ids = frontend_instances(config, out)
     # Freeze the discovered fleet for all steps of this deployment.
     out['FrontendInstanceIds'] = ','.join(frontend_ids)
-    wait_ssm(config, [out[key] for key in ['DatabaseInstanceId', 'BackendInstanceId']] + frontend_ids)
+    ids = [out[key] for key in ['DatabaseInstanceId', 'BackendInstanceId']] + frontend_ids
+    if config.get('n8n_proposal'):
+        target = proposal_target(compute)
+        if out.get('N8nSecurityGroupId') != target['N8nSecurityGroupId']:
+            raise ValueError('Apply the application change set to configure access to the n8n security group')
+        if target['N8nInstanceId'] in ids:
+            raise ValueError('n8n must use a dedicated instance')
+        ids.append(target['N8nInstanceId'])
+        out['N8nInstanceId'] = target['N8nInstanceId']
+        remote['n8n_private_ip'] = target['N8nPrivateIp']
+    wait_ssm(config, ids)
     return remote, out
 
 
-def package_sources(schema_path):
+def package_sources(schema_path, proposal_path=None):
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode='w:gz') as archive:
-        for path, name in [(ROOT / 'scripts/remote_application.py', 'remote_application.py'),
-                           (schema_path, 'schema.sql')]:
+        files = [(ROOT / 'scripts/remote_application.py', 'remote_application.py'),
+                 (schema_path, 'schema.sql')]
+        if proposal_path:
+            files.append((proposal_path, 'proposal.json'))
+        for path, name in files:
             archive.add(path, arcname=name, recursive=False)
     return buffer.getvalue()
 
 
 def remote_commands(action, config, package):
-    if action not in {'database', 'backend', 'frontend-assets', 'frontend', 'verify-backend', 'verify-frontend'}:
+    if action not in {'database', 'backend', 'frontend-assets', 'frontend', 'n8n-proposal', 'proposal-database', 'n8n-mysql',
+                      'verify-backend', 'verify-frontend'}:
         raise ValueError('Invalid remote action')
     encoded = base64.b64encode(package).decode()
     context = base64.b64encode(json.dumps(config).encode()).decode()
@@ -268,10 +312,34 @@ def remote_commands(action, config, package):
 def deployment_request(config, schema_path):
     remote, out = deployment_context(config)
     package = package_sources(schema_path)
-    steps = []
-    # database and backend single-instance steps
-    for component, key in [('database', 'DatabaseInstanceId'), ('backend', 'BackendInstanceId')]:
-        steps.append({'component': component, 'instanceId': out[key], 'commands': remote_commands(component, remote, package)})
+    steps = [{'component': 'database', 'instanceId': out['DatabaseInstanceId'],
+              'commands': remote_commands('database', remote, package)}]
+    if config.get('n8n_proposal'):
+        proposal = {'mysql_credential_id': 'noctua-mysql', **config['n8n_proposal']}
+        prefix = config['db_password_parameter'].rsplit('/', 1)[0]
+        writer = {
+            'region': config['region'], 'n8n_private_ip': remote['n8n_private_ip'],
+            'db_password_parameter': config['db_password_parameter'],
+            'writer_password_parameter': prefix + '/n8n-password',
+            'mysql_ca_parameter': prefix + '/n8n-ca',
+            'n8n_api_key_parameter': proposal['api_key_parameter'],
+            'initialize_writer_secret': True,
+        }
+        if len({writer[key] for key in ('db_password_parameter', 'writer_password_parameter',
+                                        'mysql_ca_parameter', 'n8n_api_key_parameter')}) != 4:
+            raise ValueError('Password, API key, CA and reader password require separate SSM parameters')
+        steps.append({'component': 'proposal-database', 'instanceId': out['DatabaseInstanceId'],
+                      'commands': remote_commands('proposal-database', writer, package)})
+        credential = {**writer, 'database_private_ip': remote['database_private_ip'],
+                      'mysql_credential_id': proposal['mysql_credential_id']}
+        steps.append({'component': 'n8n-mysql', 'instanceId': out['N8nInstanceId'],
+                      'commands': remote_commands('n8n-mysql', credential, package)})
+        n8n_config = {'region': config['region'], 'n8n_proposal': proposal}
+        steps.append({'component': 'n8n-proposal', 'instanceId': out['N8nInstanceId'],
+                      'commands': remote_commands('n8n-proposal', n8n_config,
+                                                  package_sources(schema_path, PROPOSAL_WORKFLOW))})
+    steps.append({'component': 'backend', 'instanceId': out['BackendInstanceId'],
+                  'commands': remote_commands('backend', remote, package)})
     targets = frontend_targets(config, remote, out)
     # Every frontend must have the new assets before any node serves the new HTML.
     for fid, node_config in targets:
@@ -311,6 +379,29 @@ def send_and_wait(config, step):
             raise RuntimeError(f"{step['component']} failed: {status['Status']}; inspect SSM command {command_id}")
         time.sleep(10)
     raise TimeoutError(f'SSM command {command_id} did not finish; inspect it before another deployment')
+
+
+def compute_n8n_plan(config):
+    # Preserve the live stack, including any legacy database or out-of-band resources.
+    from cloudformation_yaml import load_template
+    name = config['compute_stack_name']
+    current = stack(config, name)
+    live = aws(config, 'cloudformation', 'get-template', {'StackName': name, 'TemplateStage': 'Original'})['TemplateBody']
+    template = load_template(live) if isinstance(live, str) else live
+    source = load_template((ROOT / 'files/compute.yaml').read_text(encoding='utf-8'))
+    resources = template['Resources']
+    resources['N8nSecurityGroup'] = source['Resources']['N8nSecurityGroup']
+    if 'EC2N8N' in resources:
+        resources['EC2N8N']['Properties']['SecurityGroupIds'] = [{'Ref': 'N8nSecurityGroup'}]
+    else:
+        resources['EC2N8N'] = source['Resources']['EC2N8N']
+    for logical_id in ('StartTextractLambda', 'GetTextLambda'):
+        resources[logical_id] = source['Resources'][logical_id]
+    template.setdefault('Outputs', {}).update({key: value for key, value in source['Outputs'].items()
+                                               if key.startswith(('N8n', 'StartTextract', 'GetText', 'Proposals'))})
+    create_plan(config, name, json.dumps(template),
+                [{'ParameterKey': item['ParameterKey'], 'UsePreviousValue': True}
+                 for item in current.get('Parameters', [])], 'Configure private n8n and Textract for proposal uploads')
 
 
 def retire_database_plan(config):
@@ -354,7 +445,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, default=ROOT / 'files/application.local.json')
     sub = parser.add_subparsers(dest='action', required=True)
-    for name in ['plan', 'init-db-secret', 'retire-database-plan']:
+    plan = sub.add_parser('plan')
+    plan.add_argument('--proposal-network', action='store_true',
+                      help='Prepare private n8n routes before Bedrock/Pinecone credentials are available')
+    for name in ['compute-n8n-plan', 'init-db-secret', 'retire-database-plan']:
         sub.add_parser(name)
     apply = sub.add_parser('apply')
     apply.add_argument('--change-set', required=True)
@@ -368,7 +462,9 @@ def main():
     identity = aws(config, 'sts', 'get-caller-identity')
     print('AWS account:', identity['Account'], '| region:', config['region'])
     if args.action == 'plan':
-        plan_application(config)
+        plan_application(config, proposal_network=args.proposal_network)
+    elif args.action == 'compute-n8n-plan':
+        compute_n8n_plan(config)
     elif args.action == 'apply':
         apply_plan(config, args.change_set)
     elif args.action == 'init-db-secret':
