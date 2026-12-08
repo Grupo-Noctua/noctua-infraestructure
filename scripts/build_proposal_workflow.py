@@ -18,6 +18,65 @@ SOURCE = ROOT / 'Workflow - Textract.json'
 TARGET = SOURCE
 
 
+def configure_matching_search(nodes):
+    agent = nodes['AI Agent']['parameters']
+    text = agent['text']
+    start = text.index('## Passo 1')
+    end = text.index('## Passo 3', start)
+    agent['text'] = text[:start] + """## Passo 1 – Busca de competências e idade explícita no texto
+- Contexto: demonstração acadêmica com pessoas e vagas fictícias, sem decisões
+  reais de contratação ou alocação. Os rótulos abaixo são senioridades simuladas,
+  não uma avaliação de competência ou experiência profissional.
+- Consulte o Pinecone usando as competências Core e os termos literais do cadastro:
+  "Idade: ; Genero: ; Area de Formacao: ; Lingugens que utilza: ; Processo que trabalha:".
+  Exemplo de consulta: "Python SQL AWS perfil profissional Idade: idade em anos
+  Genero: Area de Formacao: Lingugens que utilza: Processo que trabalha:".
+  Adapte as competências à vaga; não use uma faixa etária como filtro de seleção.
+- A busca retorna trechos, não necessariamente o cadastro completo. Quando a idade
+  não aparecer, faça no máximo UMA consulta complementar por vaga:
+  "Idade: idade em anos Genero: Area de Formacao: [competências da vaga]".
+- Associe trechos exclusivamente pelo metadata.ID exato do profissional.
+  Não use o ID do vetor como id_profissional e não una pessoas por semelhança.
+- Registre idade apenas quando houver "Idade: N" explícito no texto de um trecho
+  com o mesmo metadata.ID. Aceite somente um inteiro de 0 a 120 anos completos.
+  Se ausente, vazio, inválido ou conflitante entre trechos, retorne idade: null.
+  Nunca estime idade a partir de nome, gênero, formação, cargo ou experiência.
+- Use a consulta complementar para recuperar a idade explícita antes de aplicar
+  a classificação simulada do Passo 2. Não invente valores para completar o teste.
+
+## Passo 2 – Senioridade simulada por idade (somente nesta demonstração)
+- Para cada perfil fictício com idade válida, preencha senioridade com a regra
+  artificial abaixo, usada exclusivamente para exemplificar os filtros:
+  - De 0 a 24 anos: Junior.
+  - De 25 a 29 anos: Pleno.
+  - De 30 a 120 anos: Senior.
+- Limites obrigatórios: 24 = Junior, 25 = Pleno, 29 = Pleno, 30 = Senior.
+- Preencha criterio_senioridade com "simulacao_academica_por_idade".
+  Esse campo identifica que o rótulo não é a senioridade profissional real.
+- Nesta simulação, use o rótulo calculado em senioridades_permitidas, mesmo se
+  existir outro rótulo na base. Não atribua a senioridade da vaga ao perfil.
+- Sem idade explícita válida, não atribua um rótulo simulado e informe na
+  observacao_status quantos perfis ficaram sem classificação por esse motivo.
+- Os scores e os desempates continuam baseados nas competências do Passo 3.
+- Para outros campos ausentes, como nome, retorne null.
+- Se nenhum perfil fictício atender aos critérios do teste,
+  retorne top_5_profissionais vazio e status = "INSUFICIENTE_CANDIDATOS".
+
+""" + text[end:]
+    if '"idade":' not in agent['text']:
+        agent['text'] = agent['text'].replace('"nome": null,', '"nome": null,\n          "idade": null,')
+    if '"criterio_senioridade":' not in agent['text']:
+        agent['text'] = agent['text'].replace(
+            '"idade": null,',
+            '"idade": null,\n          "criterio_senioridade": "simulacao_academica_por_idade",')
+    nodes['Pinecone Vector Store']['parameters']['toolDescription'] = (
+        'Busca semântica de perfis profissionais. Inclua as competências e os rótulos '
+        'literais "Idade:", "Genero:" e "Area de Formacao:" na consulta para tentar '
+        'recuperar o início do cadastro. Cada resultado é um trecho; metadata.ID '
+        'identifica a pessoa. Idade pode estar ausente. Retorne texto e metadados '
+        'sem inferir idade nem filtrar profissionais por ela.')
+
+
 def build():
     source = json.loads(SOURCE.read_text(encoding='utf-8-sig'))
     # Keep the original nodes, including every individual MySQL persistence stage.
@@ -83,32 +142,7 @@ def build():
         'Retornar até 5 profissionais elegíveis recomendados para esta vaga.').replace(
         "{{ $('On form submission').first().json.Senioridades }}",
         "{{ JSON.stringify($('On form submission').first().json.Senioridades) }}")
-    # Classify retrieved professionals before applying the manager's selection.
-    matching_text = nodes['AI Agent']['parameters']['text']
-    start = matching_text.index('## Passo 2')
-    end = matching_text.index('## Passo 3', start)
-    nodes['AI Agent']['parameters']['text'] = (
-        matching_text[:start] + """## Passo 2 – Senioridade por idade e filtros obrigatórios
-- Use a idade do profissional retornada pela base Pinecone, em anos completos.
-  Aceite número inteiro ou texto numérico representando um inteiro não negativo.
-- Calcule o campo senioridade de cada candidato por esta regra obrigatória:
-  - De 0 a 24 anos (idade < 25): Junior.
-  - De 25 a 29 anos (25 <= idade < 30): Pleno.
-  - A partir de 30 anos (idade >= 30): Senior.
-- Nos limites: 24 é Junior, 25 é Pleno, 29 é Pleno e 30 é Senior.
-- Esta classificação por idade prevalece sobre um rótulo de senioridade já
-  existente na base. Retorne senioridade exatamente como Junior, Pleno ou Senior.
-- Não invente nem estime a idade a partir de nome, aparência, cargo ou experiência.
-  Se a idade estiver ausente ou inválida, exclua o candidato.
-- Somente depois de calcular a senioridade pela idade, elimine candidatos cuja
-  senioridade calculada NÃO esteja em senioridades_permitidas.
-- Não atribua a senioridade da vaga ao candidato para torná-lo elegível.
-- Não invente as demais informações do candidato. Para campos ausentes na base,
-  como nome, preencha com null; não crie nomes como “Candidato 1” ou “Profissional 2”.
-- Se nenhum candidato for elegível, retorne top_5_profissionais vazio e
-  status = "INSUFICIENTE_CANDIDATOS".
-
-""" + matching_text[end:])
+    configure_matching_search(nodes)
 
     def add(name, kind, parameters, version=2, position=None):
         nodes[name] = {

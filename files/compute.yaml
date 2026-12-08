@@ -139,7 +139,7 @@ Resources:
   EC2N8N:
     Type: AWS::EC2::Instance
     Properties:
-      InstanceType: t2.micro
+      InstanceType: t3.medium
       KeyName: !Ref KeyPairName
       ImageId: !Sub "{{resolve:ssm:/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id}}"
       SubnetId: !ImportValue PRIVATE-BACKEND

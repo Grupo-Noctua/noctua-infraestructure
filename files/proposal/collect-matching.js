@@ -44,6 +44,9 @@ for (const result of results) {
     if (!['string', 'number'].includes(typeof id) || !String(id).trim() || String(id).length > 100 ||
         professionals.has(String(id))) throw new Error('ID de profissional ausente ou duplicado.');
     candidate.id_profissional = String(id);
+    // Validate the returned age; this collector does not infer a seniority label.
+    const age = candidate.idade;
+    candidate.idade = Number.isInteger(age) && age >= 0 && age <= 120 ? age : null;
     professionals.add(String(id));
     let total = 0;
     for (const category of ['core', 'correlatas', 'suporte', 'complementares']) {

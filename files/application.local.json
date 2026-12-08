@@ -19,9 +19,9 @@
   "backend_memory": "768m",
   "n8n_proposal": {
     "api_key_parameter": "/noctua/lab/n8n/proposal-api-key",
-    "aws_credential_id": "ptsfmvZZRcqfOvSk",
-    "bedrock_credential_id": "2yIqtNFAQmpEVURE",
-    "pinecone_credential_id": "1ukcLUHB3W1HcT5N",
+    "aws_credential_id": "vKIyW5FHSvKbmfZS",
+    "bedrock_credential_id": "InkxR9MbQ09GPSbV",
+    "pinecone_credential_id": "JbYRlnxF27ME7SkH",
     "mysql_credential_id": "noctua-mysql",
     "bucket": "noctua-bronze-259845991425-us-east-1",
     "start_function": "start-textract",

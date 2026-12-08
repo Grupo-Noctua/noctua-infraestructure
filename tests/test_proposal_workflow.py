@@ -121,9 +121,10 @@ class ProposalTests(unittest.TestCase):
             'Code in JavaScript1': [{'vaga': {'id_vaga': 1, 'senioridade': 'Senior'}}],
         }
 
-        def match(levels, bad_score=False):
+        def match(levels, bad_score=False, ages=None):
             candidates = [{
                 'id_profissional': str(i), 'senioridade': level,
+                'idade': ages[i] if ages is not None else None,
                 'score_total': 1 if bad_score else 0,
                 'score_detalhado': dict.fromkeys(categories, 0),
                 'competencias_match': {category: [] for category in categories},
@@ -146,6 +147,15 @@ class ProposalTests(unittest.TestCase):
         self.assertEqual(vacancy['top_5_profissionais'], [])
         self.assertEqual(vacancy['status'], 'INSUFICIENTE_CANDIDATOS')
         self.assertIn('error', match(['Senior'], bad_score=True))
+        # Age is optional display data, independent of declared seniority and score.
+        for ages in ([23, 60], [None, 30], [-1, 'inventada']):
+            vacancy = match(['Senior', 'Junior'], ages=ages)['result'][0]['json']['resultado_por_vaga'][0]
+            candidates = vacancy['top_5_profissionais']
+            self.assertEqual([c['id_profissional'] for c in candidates], ['0', '1'])
+            self.assertEqual([c['senioridade'] for c in candidates], ['Senior', 'Junior'])
+            self.assertEqual([c['score_total'] for c in candidates], [0, 0])
+            self.assertEqual([c['idade'] for c in candidates],
+                             [age if isinstance(age, int) and 0 <= age <= 120 else None for age in ages])
 
 
 if __name__ == '__main__':

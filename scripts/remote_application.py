@@ -187,14 +187,21 @@ def bootstrap_database(config, schema):
         run('apt-get', 'install', '-y', 'mysql-server', timeout=900)
     prepare_database_storage(config)
 
-    checksum = hashlib.sha256(schema.read_bytes()).hexdigest()
+    schema_bytes = schema.read_bytes()
+    normalized_schema = schema_bytes.replace(b'\r\n', b'\n')
+    checksum = hashlib.sha256(normalized_schema).hexdigest()
+    # Existing baselines recorded raw bytes, including Windows CRLF line endings.
+    compatible_checksums = {
+        hashlib.sha256(content).hexdigest()
+        for content in (schema_bytes, normalized_schema, normalized_schema.replace(b'\n', b'\r\n'))
+    }
     exists = mysql("SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name='NOCTUA';") == '1'
     if exists:
         marker = mysql("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='noctua_deployment' AND table_name='schema_versions';")
         if marker != '1':
             raise RuntimeError('NOCTUA already exists without a completed bootstrap record; inspect partial initialization')
         recorded = mysql("SELECT checksum FROM noctua_deployment.schema_versions WHERE version='baseline-v1';")
-        if recorded != checksum:
+        if recorded not in compatible_checksums:
             raise RuntimeError('Schema checksum changed; apply an explicit migration rather than re-running the baseline')
     else:
         mysql(schema.read_text(encoding='utf-8'))
